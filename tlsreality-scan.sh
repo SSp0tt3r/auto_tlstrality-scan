@@ -75,8 +75,9 @@ echo "Для использования обнаруженного диапаз�
 read -r -p "CIDR [$DETECTED_CIDR]: " CIDR
 CIDR="${CIDR:-$DETECTED_CIDR}"
 
+
 # Проверка CIDR
-python3 - "$CIDR" <<'PY'
+if ! python3 -c '
 import ipaddress
 import sys
 
@@ -89,35 +90,9 @@ try:
 except ValueError as e:
     print("Ошибка CIDR:", e)
     sys.exit(1)
-PY
-
-if [[ $? -ne 0 ]]; then
+' "$CIDR"; then
     exit 1
 fi
-
-echo
-echo -e "${BOLD}Выбери продолжительность сканирования:${NC}"
-echo
-echo "  1) 30 секунд"
-echo "  2) 60 секунд"
-echo "  3) 90 секунд"
-echo "  4) 120 секунд"
-echo "  5) 180 секунд"
-echo
-
-read -r -p "Твой выбор [1-5]: " CHOICE
-
-case "$CHOICE" in
-    1) DURATION=30 ;;
-    2) DURATION=60 ;;
-    3) DURATION=90 ;;
-    4) DURATION=120 ;;
-    5) DURATION=180 ;;
-    *)
-        echo -e "${RED}Неверный выбор.${NC}"
-        exit 1
-        ;;
-esac
 
 # Загрузка сканера
 if [[ ! -x "$BIN" ]]; then
