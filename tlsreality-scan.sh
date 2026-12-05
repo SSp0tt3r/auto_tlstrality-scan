@@ -18,7 +18,36 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-clear
+# ==============================================
+# ПРОВЕРКА ROOT
+# ==============================================
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Запусти скрипт от root:"
+    echo "sudo bash tlsreality-scan.sh"
+    exit 1
+fi
+
+# ==============================================
+# ИНТЕРАКТИВНЫЙ ВВОД
+# ==============================================
+
+# При запуске через curl | sudo bash stdin занят скриптом.
+# Поэтому пользовательский ввод читаем непосредственно из терминала.
+
+if [[ ! -r /dev/tty ]]; then
+    echo "Ошибка: не удалось открыть терминал для ввода."
+    echo "Запусти скрипт в интерактивном терминале."
+    exit 1
+fi
+
+exec 3</dev/tty
+
+# ==============================================
+# ЗАГОЛОВОК
+# ==============================================
+
+printf '\033c'
 
 echo -e "${CYAN}"
 echo "=============================================="
@@ -26,27 +55,39 @@ echo "          TLS REALITY SCANNER"
 echo "=============================================="
 echo -e "${NC}"
 
-# Проверка root
-if [[ $EUID -ne 0 ]]; then
-    echo -e "${RED}Запусти скрипт от root:${NC}"
-    echo "sudo bash tlsreality-scan.sh"
-    exit 1
-fi
+# ==============================================
+# ПРОВЕРКА ЗАВИСИМОСТЕЙ
+# ==============================================
 
-# Проверка зависимостей
-for cmd in wget ip timeout python3; do
+for cmd in wget ip timeout python3 awk date; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo -e "${YELLOW}Устанавливаю $cmd...${NC}"
+        echo -e "${YELLOW}Устанавливаю зависимость: $cmd${NC}"
+
         apt-get update -qq
-        apt-get install -y "$cmd"
+
+        case "$cmd" in
+            ip)
+                apt-get install -y iproute2
+                ;;
+            timeout|date)
+                apt-get install -y coreutils
+                ;;
+            *)
+                apt-get install -y "$cmd"
+                ;;
+        esac
     fi
 done
+
+# ==============================================
+# ПОДГОТОВКА РАБОЧЕЙ ДИРЕКТОРИИ
+# ==============================================
 
 mkdir -p "$WORKDIR"
 cd "$WORKDIR"
 
 # ==============================================
-# АВТОМАТИЧЕСКОЕ ОПРЕДЕЛЕНИЕ IP
+# ОПРЕДЕЛЕНИЕ IP СЕРВЕРА
 # ==============================================
 
 echo -e "${CYAN}Определяю IP сервера...${NC}"
@@ -62,10 +103,13 @@ SERVER_IP=$(awk '{
     }
 }' <<< "$ROUTE")
 
-# Резервный способ
+# Резервный способ определения IP
 if [[ -z "$SERVER_IP" ]]; then
     SERVER_IP=$(ip -4 -o addr show scope global |
-        awk 'NR==1 {split($4,a,"/"); print a[1]}')
+        awk 'NR==1 {
+            split($4,a,"/")
+            print a[1]
+        }')
 fi
 
 if [[ -z "$SERVER_IP" ]]; then
@@ -73,10 +117,14 @@ if [[ -z "$SERVER_IP" ]]; then
     exit 1
 fi
 
-# Проверка IPv4
+# ==============================================
+# ПРОВЕРКА IPv4
+# ==============================================
+
 if ! python3 -c '
 import ipaddress
 import sys
+
 try:
     ip = ipaddress.ip_address(sys.argv[1])
     if ip.version != 4:
@@ -88,10 +136,16 @@ except ValueError as e:
     exit 1
 fi
 
+# Ограничиваем сканирование одним IP.
+# /32 не включает Infinity Mode.
+
+SCAN_CIDR="${SERVER_IP}/32"
+
 echo
 echo -e "${GREEN}IP сервера:${NC} $SERVER_IP"
-echo -e "${GREEN}Режим:${NC} Infinity Mode"
-echo -e "${GREEN}CIDR:${NC} не используется"
+echo -e "${GREEN}Диапазон:${NC} $SCAN_CIDR"
+echo -e "${GREEN}Режим:${NC} ограниченное сканирование"
+echo -e "${GREEN}Количество адресов:${NC} 1"
 
 # ==============================================
 # ВЫБОР ВРЕМЕНИ
@@ -107,25 +161,44 @@ echo "  4) 120 секунд"
 echo "  5) 180 секунд"
 echo
 
-read -r -p "Твой выбор [1-5]: " CHOICE
+while true; do
 
-case "$CHOICE" in
-    1) DURATION=30 ;;
-    2) DURATION=60 ;;
-    3) DURATION=90 ;;
-    4) DURATION=120 ;;
-    5) DURATION=180 ;;
-    *)
-        echo -e "${RED}Неверный выбор.${NC}"
-        exit 1
-        ;;
-esac
+    read -r -p "Твой выбор [1-5]: " CHOICE <&3
+
+    case "$CHOICE" in
+        1)
+            DURATION=30
+            break
+            ;;
+        2)
+            DURATION=60
+            break
+            ;;
+        3)
+            DURATION=90
+            break
+            ;;
+        4)
+            DURATION=120
+            break
+            ;;
+        5)
+            DURATION=180
+            break
+            ;;
+        *)
+            echo -e "${RED}Неверный выбор. Введи число от 1 до 5.${NC}"
+            ;;
+    esac
+
+done
 
 # ==============================================
 # ЗАГРУЗКА СКАНЕРА
 # ==============================================
 
 if [[ ! -s "$BIN" ]]; then
+
     echo
     echo -e "${CYAN}Загружаю RealiTLScanner v${VERSION}...${NC}"
 
@@ -134,9 +207,20 @@ if [[ ! -s "$BIN" ]]; then
         echo -e "${RED}Ошибка загрузки сканера.${NC}"
         exit 1
     fi
+
 fi
 
 chmod +x "$BIN"
+
+# ==============================================
+# ПРОВЕРКА БИНАРНОГО ФАЙЛА
+# ==============================================
+
+if ! "$WORKDIR/$BIN" -h >/dev/null 2>&1; then
+    echo -e "${RED}Не удалось проверить запуск сканера.${NC}"
+    echo "Возможно, бинарный файл несовместим с системой."
+    exit 1
+fi
 
 # ==============================================
 # ПОДТВЕРЖДЕНИЕ
@@ -145,19 +229,32 @@ chmod +x "$BIN"
 echo
 echo "=============================================="
 echo " IP:          $SERVER_IP"
-echo " Режим:       Infinity Mode"
+echo " Диапазон:    $SCAN_CIDR"
+echo " Режим:       Ограниченный"
 echo " Время:       ${DURATION} секунд"
 echo " Потоки:      2"
 echo " Порт:        443"
 echo "=============================================="
 echo
 
-read -r -p "Начать сканирование? [y/N]: " CONFIRM
+while true; do
 
-if [[ ! "$CONFIRM" =~ ^[YyДд]$ ]]; then
-    echo "Отменено."
-    exit 0
-fi
+    read -r -p "Начать сканирование? [y/N]: " CONFIRM <&3
+
+    case "$CONFIRM" in
+        [YyДд])
+            break
+            ;;
+        [NnНн]|"")
+            echo "Отменено."
+            exit 0
+            ;;
+        *)
+            echo "Введи y или n."
+            ;;
+    esac
+
+done
 
 # ==============================================
 # ЗАПУСК СКАНИРОВАНИЯ
@@ -179,7 +276,7 @@ timeout \
     --kill-after=5s \
     "${DURATION}s" \
     "./$BIN" \
-    -addr "$SERVER_IP" \
+    -addr "$SCAN_CIDR" \
     -thread 2 \
     -timeout 3 \
     -out "$CSV" \
@@ -195,7 +292,7 @@ ELAPSED=$((END - START))
 echo
 echo -e "${YELLOW}Сканирование остановлено.${NC}"
 
-if [[ $EXIT_CODE -eq 124 || $EXIT_CODE -eq 130 ]]; then
+if [[ $EXIT_CODE -eq 124 || $EXIT_CODE -eq 130 || $EXIT_CODE -eq 137 ]]; then
     echo -e "${GREEN}Время сканирования завершено.${NC}"
 elif [[ $EXIT_CODE -ne 0 ]]; then
     echo -e "${YELLOW}Код завершения: $EXIT_CODE${NC}"
@@ -220,41 +317,59 @@ csvfile = sys.argv[2]
 
 domains = Counter()
 
-# Основной источник — журнал успешных TLS-подключений.
-# Он сохраняется даже при принудительной остановке сканера.
+# ==============================================
+# ОСНОВНОЙ ИСТОЧНИК — CSV
+# ==============================================
 
-pattern = re.compile(
-    r'\bConnected to target\b.*?\bdomain=(?:"([^"]+)"|(\S+))'
-)
-
-if os.path.isfile(logfile):
-    with open(logfile, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            match = pattern.search(line)
-            if match:
-                domain = (match.group(1) or match.group(2)).strip()
-                if domain:
-                    domains[domain] += 1
-
-# Резервный источник — CSV, если в журнале нет результатов.
-if not domains and os.path.isfile(csvfile):
+if os.path.isfile(csvfile) and os.path.getsize(csvfile) > 0:
     try:
         with open(
             csvfile,
             encoding="utf-8-sig",
             newline=""
         ) as f:
+
             reader = csv.DictReader(f)
 
-            for row in reader:
-                domain = (row.get("CERT_DOMAIN") or "").strip()
-                if domain:
-                    domains[domain] += 1
+            if reader.fieldnames and "CERT_DOMAIN" in reader.fieldnames:
+                for row in reader:
+                    domain = (row.get("CERT_DOMAIN") or "").strip()
+
+                    if domain:
+                        domains[domain] += 1
 
     except (OSError, csv.Error) as e:
         print("Ошибка чтения CSV:", e)
 
-# Вывод
+# ==============================================
+# РЕЗЕРВНЫЙ ИСТОЧНИК — ЛОГ
+# ==============================================
+
+if not domains and os.path.isfile(logfile):
+
+    pattern = re.compile(
+        r'\bConnected to target\b.*?\bdomain=(?:"([^"]+)"|(\S+))'
+    )
+
+    with open(
+        logfile,
+        encoding="utf-8",
+        errors="replace"
+    ) as f:
+
+        for line in f:
+            match = pattern.search(line)
+
+            if match:
+                domain = (match.group(1) or match.group(2)).strip()
+
+                if domain:
+                    domains[domain] += 1
+
+# ==============================================
+# ВЫВОД СТАТИСТИКИ
+# ==============================================
+
 print()
 print("=" * 68)
 print("                 CERT-DOMAIN STATISTICS")
@@ -262,8 +377,12 @@ print("=" * 68)
 
 if not domains:
     print("Домены не обнаружены.")
+
 else:
-    width = max(15, min(55, max(len(d) for d in domains)))
+    width = max(
+        15,
+        min(55, max(len(d) for d in domains))
+    )
 
     print(f"{'ДОМЕН':<{width}} | {'СЧЁТЧИК':>12}")
     print("-" * (width + 16))
@@ -280,6 +399,7 @@ print(f"Уникальных доменов: {len(domains)}")
 print(f"Всего обнаружений:  {sum(domains.values())}")
 
 print("=" * 68)
+
 PY
 
 # ==============================================
@@ -294,7 +414,8 @@ echo "=============================================="
 echo -e "${NC}"
 
 echo "IP сервера:       $SERVER_IP"
-echo "Режим:            Infinity Mode"
+echo "Диапазон:         $SCAN_CIDR"
+echo "Режим:            Ограниченный"
 echo "Время:            ${ELAPSED} сек."
 echo "Лог:              $LOG"
 echo "CSV:              $CSV"
